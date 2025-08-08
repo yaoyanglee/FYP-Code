@@ -1,0 +1,191 @@
+#!/bin/bash
+#PBS -l select=1:ncpus=16:mem=64gb:ngpus=2
+#PBS -l walltime=12:00:00
+#PBS -j oe
+#PBS -N video_benchmark_experiment
+#PBS -o ./logs/experiment.log
+
+# Experiment Configuration Variables
+MODEL_NAME="google/gemma-3-27b-it"
+MODEL_TYPE="Gemma-3"
+MODEL_SIZE="27B"
+WINDOW_SIZE_SECONDS=20.0
+STRIDE_SECONDS_ARRAY=(10.0)  # Multiple stride values
+BASE_EXPERIMENT_NAME="${MODEL_TYPE}-${MODEL_SIZE}-${WINDOW_SIZE_SECONDS%.*}s"
+
+# Set up environment
+export scratch=/scratch/users/ntu/$USER
+export SINGULARITYENV_CUDA_VISIBLE_DEVICES=0,1
+export SINGULARITYENV_HF_TOKEN=$(cat $HOME/.hf_token)
+export SINGULARITYENV_HF_HOME=$scratch/.cache/huggingface
+
+# Load required modules
+module load singularity
+module load cuda
+module load miniforge3
+conda activate vllm
+
+# Create necessary directories
+mkdir -p $scratch/.cache/huggingface
+mkdir -p $scratch/logs
+
+cd $PBS_O_WORKDIR
+
+# Redirect all subsequent output to log file in real-time
+exec > >(tee ./logs/stdout_${BASE_EXPERIMENT_NAME}.log) 2>&1
+
+echo "Starting multi-stride experiments at $(date)"
+echo "Job ID: $PBS_JOBID"
+echo "Node: $(hostname)"
+echo "Configuration:"
+echo "  Model: $MODEL_NAME"
+echo "  Window Size: ${WINDOW_SIZE_SECONDS}s"
+echo "  Stride Values: ${STRIDE_SECONDS_ARRAY[@]}"
+echo "  Base Experiment Name: $BASE_EXPERIMENT_NAME"
+echo "Files:"
+echo "  Main Output: $PBS_O_WORKDIR/logs/stdout_${BASE_EXPERIMENT_NAME}.log"
+echo "  vLLM Server: $PBS_O_WORKDIR/logs/vllm_server_${BASE_EXPERIMENT_NAME}.log"
+echo "  HTTP Server: $PBS_O_WORKDIR/logs/http_server_${BASE_EXPERIMENT_NAME}.log"
+
+# Function to cleanup on exit
+cleanup() {
+    echo "Cleaning up processes..."
+    if [ ! -z "$VLLM_PID" ]; then
+        echo "Stopping vLLM server (PID: $VLLM_PID)"
+        kill $VLLM_PID 2>/dev/null
+    fi
+    if [ ! -z "$HTTP_PID" ]; then
+        echo "Stopping HTTP server (PID: $HTTP_PID)"
+        kill $HTTP_PID 2>/dev/null
+    fi
+    echo "Cleanup completed"
+}
+
+# Set trap to cleanup on exit
+trap cleanup EXIT
+
+echo "Changing to video-analysis directory: $PBS_O_WORKDIR/video-analysis"
+cd $PBS_O_WORKDIR/video-analysis
+
+# 1. Start vLLM server in background
+echo "Starting vLLM server with model: $MODEL_NAME"
+singularity run \
+  --nv \
+  -B $scratch/.cache/huggingface \
+  $scratch/sif_images/vllm_openai.sif \
+  --model $MODEL_NAME \
+  --trust-remote-code \
+  --enforce_eager \
+  --max-model-len 8192 \
+  --gpu-memory-utilization 0.9 \
+  --tensor-parallel-size 2 \
+  --enable-chunked-prefill \
+  --host 0.0.0.0 \
+  --port 8000 > $PBS_O_WORKDIR/logs/vllm_server_${BASE_EXPERIMENT_NAME}.log 2>&1 &
+
+VLLM_PID=$!
+echo "vLLM server started with PID: $VLLM_PID (log: vllm_server_${BASE_EXPERIMENT_NAME}.log)"
+
+# 2. Start HTTP file server in background
+echo "Starting HTTP file server..."
+python -m http.server 8001 > $PBS_O_WORKDIR/logs/http_server_${BASE_EXPERIMENT_NAME}.log 2>&1 &
+HTTP_PID=$!
+echo "HTTP file server started with PID: $HTTP_PID (log: http_server_${BASE_EXPERIMENT_NAME}.log)"
+
+# 3. Wait for servers to be ready
+echo "Waiting for servers to start up..."
+sleep 30
+
+# Check if vLLM server is responding
+echo "Checking vLLM server health..."
+for i in {1..20}; do
+    if curl -f http://localhost:8000/health >/dev/null 2>&1; then
+        echo "vLLM server is ready!"
+        break
+    fi
+    if [ $i -eq 20 ]; then
+        echo "ERROR: vLLM server failed to start within 20 minutes"
+        exit 1
+    fi
+    echo "Waiting for vLLM server... (attempt $i/20)"
+    sleep 60
+done
+
+# Check if HTTP server is responding
+echo "Checking HTTP file server..."
+if curl -f http://localhost:8001 >/dev/null 2>&1; then
+    echo "HTTP file server is ready!"
+else
+    echo "WARNING: HTTP file server may not be ready"
+fi
+
+# 4. Run experiments for each stride value
+echo "Starting benchmark experiments for ${#STRIDE_SECONDS_ARRAY[@]} different stride values..."
+
+for STRIDE_SECONDS in "${STRIDE_SECONDS_ARRAY[@]}"; do
+    # Generate experiment name for this stride
+    EXPERIMENT_NAME="${BASE_EXPERIMENT_NAME}-${STRIDE_SECONDS%.*}s"
+    CONFIG_FILE="config_${EXPERIMENT_NAME}.json"
+    
+    echo ""
+    echo "=============================================="
+    echo "Starting experiment: $EXPERIMENT_NAME"
+    echo "Window: ${WINDOW_SIZE_SECONDS}s, Stride: ${STRIDE_SECONDS}s"
+    echo "=============================================="
+    
+    # Generate dynamic config file for this stride
+    echo "Generating $CONFIG_FILE with model: $MODEL_NAME, window: ${WINDOW_SIZE_SECONDS}s, stride: ${STRIDE_SECONDS}s"
+    cat > $CONFIG_FILE << EOF
+{
+  "sliding_window": {
+    "window_size_seconds": $WINDOW_SIZE_SECONDS,
+    "stride_seconds": $STRIDE_SECONDS,
+    "min_window_size_seconds": 10,
+    "target_fps_values": [1]
+  },
+  "model": {
+    "model_path": "$MODEL_NAME",
+    "api_base_url": "http://localhost:8000",
+    "static_server_url": "http://localhost:8001",
+    "temperature": 0.0,
+    "top_p": 1,
+    "max_tokens": 1
+  },
+  "system": {
+    "temp_dir": "tmp_${EXPERIMENT_NAME}",
+    "output_path": "results",
+    "timeout_seconds": 300,
+    "max_concurrent_requests": 1,
+    "save_individual_requests": true,
+    "save_detailed_metrics": true,
+    "keep_temp_files": false
+  },
+  "prompts": {
+    "abuse": "Describe the frames and determine if they show any abuse. Start your response with 'Yes' or 'No'.",
+    "arson": "Describe the frames and determine if they show arson. Start your response with 'Yes' or 'No'.",
+    "fighting": "Describe the frames and determine if they show people fighting. Start your response with 'Yes' or 'No'.",
+    "shooting": "Describe the frames and determine if they show a shooting. Start your response with 'Yes' or 'No'.",
+    "shoplifting": "Describe the frames and determine if they show shoplifting. Start your response with 'Yes' or 'No'.",
+    "stealing": "Describe the frames and determine if they show stealing. Start your response with 'Yes' or 'No'.",
+    "vandalism": "Describe the frames and determine if they show vandalism. Start your response with 'Yes' or 'No'."
+  }
+}
+EOF
+
+    # Run the benchmark experiment for this stride
+    echo "Running experiment: $EXPERIMENT_NAME"
+    echo "Using config file: $CONFIG_FILE"
+    
+    python -u execute_benchmark.py --config $CONFIG_FILE sliding-window selected_videos.json --experiment-name $EXPERIMENT_NAME
+    
+    # Clean up config file after experiment completion
+    echo "Cleaning up config file: $CONFIG_FILE"
+    rm -f $CONFIG_FILE
+    
+    echo "Completed experiment: $EXPERIMENT_NAME at $(date)"
+    echo ""
+done
+
+echo "=============================================="
+echo "All stride experiments completed at $(date)"
+echo "=============================================="
